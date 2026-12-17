@@ -2584,3 +2584,21 @@ test('AI assist context settings default safely, stay non-portable, clamp finite
   }
   assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), before);
 });
+
+test('sidebarPinnedProject defaults off, validates boolean, persists, and is portable', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'agy-pinned-project-settings-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const store = createSettingsStore(directory);
+  assert.equal(DEFAULT_SETTINGS.sidebarPinnedProject, false);
+  assert.equal(NON_PORTABLE_SETTING_KEYS.has('sidebarPinnedProject'), false);
+  assert.equal(store.get().sidebarPinnedProject, false);
+
+  store.set({ sidebarPinnedProject: true });
+  assert.equal(createSettingsStore(directory).get().sidebarPinnedProject, true);
+  assert.throws(() => store.set({ sidebarPinnedProject: 'true' }), /设置/);
+
+  const exported = exportSettingsPayload(store.get());
+  assert.equal(exported.settings.sidebarPinnedProject, true);
+  assert.equal(sanitizeImportedSettings(exported).patch.sidebarPinnedProject, true);
+  assert.equal(store.reset().sidebarPinnedProject, false);
+});
