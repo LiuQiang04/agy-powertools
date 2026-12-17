@@ -549,3 +549,55 @@ test('buildEnhancementMessages preserves long Chinese history, keeps the tail on
     assert.ok(conv.length > 1500);
   }
 });
+
+test('redactSensitiveText redacts CLI passwords and createPromptEnhancer redacts custom provider apiKey across draft, history, and rules', async t => {
+  const cliLine = [
+    'PGPASSWORD=pgSecret99 psql -h db.local',
+    'curl -sS -u alice:wonderSecret https://api.example.com',
+    'curl --user=bob:bobPass https://api.example.com',
+    'mysql -u root -pMySqlPass42 appdb',
+    'sshpass -p SshSecret77 ssh deploy@host'
+  ].join('\n');
+  const redacted = redactSensitiveText(cliLine);
+  for (const leaked of ['pgSecret99', 'alice:wonderSecret', 'bob:bobPass', 'MySqlPass42', 'SshSecret77']) {
+    assert.equal(redacted.includes(leaked), false, `must redact ${leaked}`);
+  }
+  assert.ok(redacted.includes('PGPASSWORD=[REDACTED]'));
+  assert.ok(redacted.includes('curl -sS -u [REDACTED]'));
+  assert.ok(redacted.includes('curl --user=[REDACTED]'));
+  assert.ok(redacted.includes('mysql -u root -p[REDACTED] appdb'));
+  assert.ok(redacted.includes('sshpass -p [REDACTED] ssh deploy@host'));
+  // Interactive mysql -p without inline password must not redact database name
+  assert.equal(redactSensitiveText('mysql -u root -p appdb'), 'mysql -u root -p appdb');
+
+  const dir = mkdtempSync(join(tmpdir(), 'agy-enhance-secret-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const customApiKey = 'custom-relay-credential-884422';
+  writeFileSync(join(dir, 'AGENTS.md'), `Never commit ${customApiKey} to git.\n`);
+
+  const outbound = [];
+  const enhancer = createPromptEnhancer();
+  const res = await enhancer.enhance({
+    draft: `Debug relay using ${customApiKey}`,
+    workspacePath: dir,
+    includeContext: true,
+    includeHistory: true,
+    recentTurns: [{ user: `Key was ${customApiKey}`, assistant: `Seen ${customApiKey}` }],
+    aiConfig: { provider: 'openai', baseUrl: 'https://api.example.com/v1', model: 'gpt-4o-mini', apiKey: customApiKey },
+    execFileFn: (_cmd, _args, _opts, cb) => cb(null, '## main\0'),
+    fetcher: async (_url, init) => {
+      outbound.push(String(init.body));
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'Debug the relay configuration.' } }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+  });
+  assert.equal(res.ok, true);
+  assert.equal(outbound.length, 1);
+  assert.equal(outbound[0].includes(customApiKey), false, 'custom provider apiKey must be redacted from outbound enhancement payload');
+  const sentFields = JSON.parse(JSON.parse(outbound[0]).messages[1].content);
+  assert.ok(sentFields.user_draft.includes('[REDACTED]'));
+  assert.ok(sentFields.recent_conversation.includes('[REDACTED]'));
+  assert.ok(sentFields.project_rules.includes('[REDACTED]'));
+});

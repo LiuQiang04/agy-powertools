@@ -2534,7 +2534,7 @@ test('AI assist context settings default safely, stay non-portable, clamp finite
     betaPredictContextTurns: 6,
     betaPredictContextMaxChars: 16000,
     betaPredictIncludeCode: true,
-    betaPredictIncludeTools: true,
+    betaPredictIncludeTools: false,
     betaPromptEnhanceHistoryTurns: 6,
     betaPromptEnhanceHistoryMaxChars: 16000,
     betaPromptEnhanceIncludeCode: true
@@ -2559,10 +2559,11 @@ test('AI assist context settings default safely, stay non-portable, clamp finite
     assert.equal(store.set({ [key]: 999999 })[key], 64000);
     assert.equal(store.set({ [key]: 8000.4 })[key], 8000);
   }
-  assert.equal(store.set({ betaPredictIncludeCode: false, betaPredictIncludeTools: false, betaPromptEnhanceIncludeCode: false }).betaPredictIncludeTools, false);
+  assert.equal(store.set({ betaPredictIncludeCode: false, betaPredictIncludeTools: true, betaPromptEnhanceIncludeCode: false }).betaPredictIncludeTools, true);
   const reloaded = createSettingsStore(dir).get();
   assert.equal(reloaded.betaPredictContextTurns, 6);
   assert.equal(reloaded.betaPredictContextMaxChars, 8000);
+  assert.equal(reloaded.betaPredictIncludeTools, true);
   assert.equal(reloaded.betaPromptEnhanceIncludeCode, false);
 
   const exported = exportSettingsPayload(reloaded, { pluginVersion: '2.21.0' });

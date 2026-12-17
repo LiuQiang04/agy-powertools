@@ -1233,6 +1233,111 @@ test('resolveIntentTurns and readCompletedIntentTurn attach redacted tools summa
   assert.equal(Object.hasOwn(quiet.turns[0], 'tools'), false);
 });
 
+test('readCompletedIntentTurn early-exits on minStepCount/minUserStep without expanding past 256 KiB and parses expanded prefixes incrementally', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-intent-incremental-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const logs = join(root, 'brain', 'inc-conv', '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+
+  // 6 turns x ~110 KiB each (~660 KiB total), with multi-byte UTF-8 text so a line spans the 256 KiB boundary.
+  const utf8Pad = '中文边界测试'.repeat(6000);
+  const lines = [];
+  for (let i = 0; i < 6; i++) {
+    lines.push(JSON.stringify({ step_index: i * 2, type: 'USER_INPUT', content: `Turn ${i + 1} ${utf8Pad.slice(0, 60)}` }));
+    lines.push(JSON.stringify({ step_index: i * 2 + 1, type: 'PLANNER_RESPONSE', content: `Reply ${i + 1} ${utf8Pad}` }));
+  }
+  const payload = lines.join('\n') + '\n';
+  assert.ok(Buffer.byteLength(payload) > 550 * 1024);
+  writeFileSync(join(logs, 'transcript.jsonl'), payload);
+
+  const origParse = JSON.parse;
+  let parseCount = 0;
+  JSON.parse = (...args) => {
+    parseCount++;
+    return origParse(...args);
+  };
+  t.after(() => { JSON.parse = origParse; });
+
+  // Early-exit when minStepCount is not yet reached: must not expand past initial 256 KiB window.
+  parseCount = 0;
+  const belowStep = await readCompletedIntentTurn('inc-conv', root, { turnLimit: 6, minStepCount: 99, includeTools: true });
+  assert.equal(belowStep, null);
+  assert.ok(parseCount < lines.length, `expected early-exit without parsing entire file (parsed ${parseCount} of ${lines.length})`);
+
+  // Early-exit when minUserStep is not yet reached: must not expand past initial 256 KiB window.
+  parseCount = 0;
+  const belowUser = await readCompletedIntentTurn('inc-conv', root, { turnLimit: 6, minUserStep: 50, includeTools: true });
+  assert.equal(belowUser, null);
+  assert.ok(parseCount < lines.length, `expected early-exit on minUserStep (parsed ${parseCount} of ${lines.length})`);
+
+  // Full 6-turn read expands incrementally: each line in the file is JSON.parsed at most once.
+  parseCount = 0;
+  const full = await readCompletedIntentTurn('inc-conv', root, { turnLimit: 6, minStepCount: 12, minUserStep: 10, includeTools: false });
+  assert.ok(full);
+  assert.equal(full.turns.length, 6);
+  assert.ok(full.turns[0].user.startsWith('Turn 1 '));
+  assert.ok(full.turns[5].user.startsWith('Turn 6 '));
+  assert.equal(full.turns[2].assistant, `Reply 3 ${utf8Pad}`);
+  assert.equal(parseCount, lines.length, 'expanded prefix reads must not re-parse already-decoded tail lines');
+});
+
+test('tool activity sanitizes run_command fallbacks, drops search queries, filters sensitive filenames, and ignores command_status', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-intent-tool-privacy-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const logs = join(root, 'brain', 'priv-conv', '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  const steps = [
+    { step_index: 0, type: 'USER_INPUT', content: 'Audit tools' },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      content: '',
+      tool_calls: [
+        { name: 'read_file', args: { Path: '/home/user/.npmrc' } },
+        { name: 'read_file', args: { Path: '/home/user/.netrc' } },
+        { name: 'read_file', args: { Path: '/home/user/.ssh/id_rsa' } },
+        { name: 'read_file', args: { Path: '/home/user/.ssh/id_ed25519' } },
+        { name: 'read_file', args: { Path: '/etc/ssl/server.pem' } },
+        { name: 'read_file', args: { Path: '/etc/ssl/private.key' } },
+        { name: 'read_file', args: { Path: '/repo/src/safe.mjs' } },
+        { name: 'run_command', args: { CommandLine: 'npm test -- --secret-arg=topsecret123' } },
+        { name: 'run_command', args: { CommandLine: 'PGPASSWORD=hunter2 psql -h prod.db -U admin' } },
+        { name: 'run_command', args: { CommandLine: 'curl -u alice:wonderland https://internal.example/api' } },
+        { name: 'run_command', args: { CommandLine: 'echo supersecretvalue' } },
+        { name: 'command_status', args: { CommandId: 'cmd-1' } },
+        { name: 'grep_search', args: { Query: 'PRIVATE_CUSTOMER_QUERY_999' } }
+      ]
+    },
+    { step_index: 2, type: 'GENERIC', content: 'ok' },
+    { step_index: 3, type: 'GENERIC', content: 'ok' },
+    { step_index: 4, type: 'GENERIC', content: 'ok' },
+    { step_index: 5, type: 'GENERIC', content: 'ok' },
+    { step_index: 6, type: 'GENERIC', content: 'ok' },
+    { step_index: 7, type: 'GENERIC', content: 'ok' },
+    { step_index: 8, type: 'GENERIC', content: 'ok' },
+    { step_index: 9, type: 'GENERIC', content: 'Command exited with code 0' },
+    { step_index: 10, type: 'GENERIC', content: 'Command exited with code 0' },
+    { step_index: 11, type: 'GENERIC', content: 'Command exited with code 1' },
+    { step_index: 12, type: 'GENERIC', content: 'Command exited with code 0' },
+    { step_index: 13, type: 'GENERIC', content: 'running' },
+    { step_index: 14, type: 'ERROR_MESSAGE', content: 'search failed' },
+    { step_index: 15, type: 'PLANNER_RESPONSE', content: 'Checked.' }
+  ];
+  writeFileSync(join(logs, 'transcript.jsonl'), steps.map(s => JSON.stringify(s)).join('\n') + '\n');
+
+  const completed = await readCompletedIntentTurn('priv-conv', root, { turnLimit: 1, includeTools: true });
+  const joined = completed.turns[0].tools.join('\n');
+  assert.ok(joined.includes('Read files: safe.mjs'));
+  assert.ok(joined.includes('npm test [ok]'));
+  assert.ok(joined.includes('psql [ok]'));
+  assert.ok(joined.includes('curl [failed, exit 1]'));
+  assert.ok(joined.includes('echo [ok]'));
+  assert.ok(joined.includes('Tool errors: grep_search'));
+  for (const leaked of ['.npmrc', '.netrc', 'id_rsa', 'id_ed25519', 'server.pem', 'private.key', 'topsecret123', 'hunter2', 'prod.db', 'alice', 'wonderland', 'internal.example', 'supersecretvalue', 'command_status', 'PRIVATE_CUSTOMER_QUERY_999']) {
+    assert.equal(joined.includes(leaked), false, `must not leak ${leaked}`);
+  }
+});
+
 test('Issue #389: completed blocking notify_user turns resolve to complete on disk while non-blocking notify_user stays running', t => {
   const root = mkdtempSync(join(tmpdir(), 'agy-notify-complete-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

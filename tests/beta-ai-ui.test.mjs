@@ -4672,6 +4672,8 @@ test('multi-line ghost overlay scrolls vertically via wheel while preserving cli
   const ghost = editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]');
   const tabBtn = ghost?.querySelector('button.agy-ghost-tab');
   assert.equal(ghost?.getAttribute('data-agy-ghost-phase'), 'ready');
+  assert.equal(ghost?.tabIndex, -1);
+  assert.equal(ghost?.getAttribute('tabindex'), '-1');
   assert.ok(tabBtn);
   assert.equal(document._listenerCount(), docListenersBefore);
   assert.equal(wheelListeners().length, 1);
@@ -4697,6 +4699,7 @@ test('multi-line ghost overlay scrolls vertically via wheel while preserving cli
   ghost.scrollHeight = 72; // maxScroll = 48
   assert.equal(sendWheel({ deltaY: -10 }).defaultPrevented, false); // already at top
   assert.equal(sendWheel({ deltaY: 20, ctrlKey: true }).defaultPrevented, false); // zoom ignored
+  assert.equal(sendWheel({ deltaY: 20, shiftKey: true }).defaultPrevented, false); // shift horizontal wheel ignored
   assert.equal(sendWheel({ deltaY: 10, deltaX: 40 }).defaultPrevented, false); // horizontal ignored
   assert.equal(ghost.scrollTop, 0);
 
@@ -4747,4 +4750,147 @@ test('multi-line ghost overlay scrolls vertically via wheel while preserving cli
   controller.dispose();
   assert.equal(wheelListeners().length, 0);
   assert.equal(document._listenerCount(), 0);
+});
+
+test('extractRecentTurns enforces a total char cap across multi-turn DOM history for both prediction and prompt enhancement', async t => {
+  const harness = createHarness({
+    betaComposerPredict: true,
+    betaPredictContextTurns: 10,
+    betaPredictContextMaxChars: 8000,
+    betaPromptEnhance: true,
+    betaPromptEnhanceContext: true,
+    betaPromptEnhanceHistory: true,
+    betaPromptEnhanceHistoryTurns: 10,
+    betaPromptEnhanceHistoryMaxChars: 8000
+  });
+  const { h, document, api, env, requests, flushMicrotasks } = harness;
+  const convView = h('div', { 'data-testid': 'conversation-view' });
+  for (let i = 1; i <= 10; i++) {
+    convView.appendChild(h('div', { 'data-testid': 'user-input-step' }, `User ${i} ${'u'.repeat(5000)}`));
+    convView.appendChild(h('div', { 'data-testid': 'agent-response' }, h('div', { 'data-testid': 'planner-response-text' }, `Reply ${i} ${'a'.repeat(12000)} END_${i}`)));
+  }
+  const editor = h('div', { contenteditable: 'true', role: 'textbox' });
+  const sendBtn = h('button', { type: 'button', 'data-testid': 'send-button' }, 'Send');
+  convView.appendChild(h('div', { className: 'surface-composer-card' },
+    h('div', { 'data-testid': 'agent-input-box' }, h('div', {}, editor)),
+    h('div', { className: 'composer-footer' }, sendBtn)));
+  document.body.appendChild(convView);
+  harness.setConvId('conv-cap');
+  harness.setRequestHandler(method => method === 'beta.predictIntent'
+    ? { ok: true, suggestion: 'Next step' }
+    : { ok: true, enhanced: 'Refined prompt' });
+
+  const controller = api.mountBetaAi(env);
+  t.after(() => controller.dispose());
+  await flushMicrotasks();
+
+  document.dispatchEvent({ type: 'pointerdown', button: 0, isTrusted: true, target: editor });
+  await flushMicrotasks();
+  const predictReq = requests.find(r => r.method === 'beta.predictIntent');
+  assert.ok(predictReq);
+  const predictTotal = predictReq.params.turns.reduce((sum, turn) => sum + turn.user.length + turn.assistant.length, 0);
+  assert.ok(predictTotal <= 13000, `prediction DOM payload must stay bounded (~1.5x charBudget), got ${predictTotal}`);
+  assert.ok(predictReq.params.turns.at(-1).assistant.includes('END_10'), 'latest turn must remain intact');
+
+  editor.textContent = 'refine this draft';
+  document.dispatchEvent({ type: 'input', target: editor });
+  document.querySelector('[data-testid="agy-composer-enhance-btn"]').dispatchEvent({ type: 'click', preventDefault() {}, stopPropagation() {} });
+  await flushMicrotasks();
+  const enhanceReq = requests.find(r => r.method === 'beta.enhancePrompt');
+  assert.ok(enhanceReq);
+  const enhanceTotal = enhanceReq.params.turns.reduce((sum, turn) => sum + turn.user.length + turn.assistant.length, 0);
+  assert.ok(enhanceTotal <= 15000, `enhancePrompt DOM payload must stay bounded rather than sending 170KB, got ${enhanceTotal}`);
+  assert.ok(enhanceReq.params.turns.at(-1).assistant.includes('END_10'), 'latest turn must remain intact for enhancePrompt');
+});
+
+test('observePrediction lookup extracts at most 1 turn and ready completion uses lightweight DOM step check', async t => {
+  const harness = createHarness({
+    betaComposerPredict: true,
+    betaAiModel: 'prov::model',
+    betaPredictContextTurns: 6,
+    betaPredictContextMaxChars: 16000
+  });
+  const { h, document, api, env, context, completedStateRequests, flushMicrotasks } = harness;
+  const convView = h('div', { 'data-testid': 'conversation-view' });
+  const userSteps = [];
+  for (let i = 0; i < 4; i++) {
+    const u = h('div', { 'data-testid': 'user-input-step', 'data-step-idx': String(i * 2) }, `Question ${i + 1}`);
+    userSteps.push(u);
+    convView.appendChild(u);
+    convView.appendChild(h('div', { 'data-testid': 'agent-response' },
+      h('div', { 'data-testid': 'cascade-system-message-toolbar', 'data-reply-idx': String(i) })));
+  }
+  const editor = h('div', { contenteditable: 'true', role: 'textbox' });
+  convView.appendChild(h('div', { 'data-testid': 'agent-input-box' }, h('div', {}, editor)));
+  document.body.appendChild(convView);
+  harness.setConvId('conv-fast');
+
+  let finalTextReads = 0;
+  context.__agyNativeAdapter = {
+    intentUserStepIndex: el => Number(el.getAttribute('data-step-idx')),
+    finalResponseText: toolbar => {
+      finalTextReads++;
+      return { finalText: `Answer ${Number(toolbar.getAttribute('data-reply-idx')) + 1}` };
+    }
+  };
+
+  harness.setCompletedStateHandler(params => {
+    if (params.action === 'lookup') {
+      return { ok: true, cached: true, attempted: true, stepIndex: 6, suggestion: 'Run the tests next' };
+    }
+    return { ok: true };
+  });
+
+  const controller = api.mountBetaAi(env);
+  t.after(() => controller.dispose());
+  await flushMicrotasks();
+
+  const lookupReq = completedStateRequests.find(p => p.action === 'lookup');
+  assert.ok(lookupReq);
+  assert.equal(lookupReq.turns.length, 1, 'lookup must extract at most 1 turn');
+  assert.equal(lookupReq.turns[0].stepIndex, 6);
+  assert.equal(document.querySelector('[data-testid="agy-composer-ghost-text"]')?.getAttribute('data-agy-ghost-phase'), 'ready');
+
+  // Subsequent syncs while completion is ready must NOT re-scan assistant responses
+  const readsAfterMount = finalTextReads;
+  controller.sync();
+  controller.sync();
+  assert.equal(finalTextReads, readsAfterMount, 'ready completion sync must use getLatestDomStepIndex without full DOM scan');
+
+  // Adding a newer user step invalidates the ready completion overlay
+  convView.insertBefore(h('div', { 'data-testid': 'user-input-step', 'data-step-idx': '8' }, 'Follow-up question'), convView.lastChild);
+  controller.sync();
+  assert.equal(document.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
+});
+
+test('Remote SSH window clears stale ready ghost overlay when prediction context settings change', async t => {
+  const harness = createHarness({
+    betaComposerPredict: true,
+    betaAiModel: 'prov::model',
+    betaPredictContextTurns: 4,
+    betaPredictIncludeCode: true
+  }, { isRemoteSsh: true });
+  const { h, document, api, env, flushMicrotasks } = harness;
+  const editor = h('div', { contenteditable: 'true', role: 'textbox' });
+  document.body.appendChild(h('div', { 'data-testid': 'conversation-view' },
+    h('div', { 'data-testid': 'user-input-step' }, 'Fix remote build'),
+    h('div', { 'data-testid': 'agent-response' }, 'Patched Makefile.'),
+    h('div', { 'data-testid': 'agent-input-box' }, h('div', {}, editor))));
+  harness.setConvId('conv-ssh');
+  harness.setRequestHandler(method => method === 'beta.predictIntent'
+    ? { ok: true, suggestion: 'Run make test on remote' }
+    : { ok: true });
+
+  const controller = api.mountBetaAi(env);
+  t.after(() => controller.dispose());
+  await flushMicrotasks();
+
+  document.dispatchEvent({ type: 'pointerdown', button: 0, isTrusted: true, target: editor });
+  await flushMicrotasks();
+  assert.equal(document.querySelector('[data-testid="agy-composer-ghost-text"]')?.getAttribute('data-agy-ghost-phase'), 'ready');
+
+  // Changing prediction context setting on SSH must clear the stale ready ghost overlay
+  harness.setOptions({ betaPredictContextTurns: 10 });
+  controller.sync();
+  assert.equal(document.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
 });
