@@ -5039,3 +5039,38 @@ test('Issue #672: sshBin settings copy renders in all 13 languages without middl
     }
   }
 });
+
+test('all 19 AI assist context labels localize cleanly across all 13 languages without middle dots', () => {
+  const labels = [
+    ['附带对话轮数', 'Conversation turns'],
+    ['每次请求最多附带的最近问答轮数。', 'Maximum number of recent user-assistant turns included per request.'],
+    ['上下文长度上限', 'Context length limit'],
+    ['优先保留最新一轮完整回复，剩余额度再向前补充更早的对话。', 'Prioritizes keeping the latest turn intact, then uses remaining budget for earlier turns.'],
+    ['保留对话中的代码块', 'Keep code blocks in history'],
+    ['开启后保留短代码块并折叠超长代码块；关闭后统一替换为 [code block]。', 'Keeps short code blocks and folds oversized ones; when off, replaces them with [code block].'],
+    ['附带最近操作摘要', 'Include recent activity summary'],
+    ['从本地会话日志提取最新一轮修改的文件与命令结果（自动脱敏且跳过 .env）。', 'Adds a redacted summary of edited files and command results from the latest turn in local logs (skips .env).'],
+    ['包含最近对话上下文', 'Include recent conversation history'],
+    ['默认关闭。开启后在改写草稿时附带当前会话最近对话（自动脱敏并优先保留最新回复）。', 'Disabled by default. Includes recent turns from the current conversation when rewriting your draft (redacted, prioritizing the latest reply).'],
+    ['2 轮', '2 turns'], ['4 轮', '4 turns'], ['6 轮', '6 turns'], ['10 轮', '10 turns'], ['20 轮', '20 turns'],
+    ['2,400 字符', '2,400 chars'], ['16,000 字符', '16,000 chars'], ['32,000 字符', '32,000 chars'], ['64,000 字符', '64,000 chars']
+  ];
+  assert.equal(labels.length, 19);
+  const document = { nodeType: 9, createTreeWalker: () => ({ nextNode: () => null }), querySelectorAll: () => [] };
+  const context = vm.createContext({ document, NodeFilter: { SHOW_TEXT: 4 }, __agyToZhTw: toZhTw, MutationObserver: class { observe() {} disconnect() {} } });
+  vm.runInContext(readFileSync('lib/native-i18n.js', 'utf8'), context);
+  assert.equal(SUPPORTED_LANGUAGES.length, 13);
+  for (const language of SUPPORTED_LANGUAGES) {
+    const pack = context.__agyLocalePack = getLocalePack(language);
+    for (const [zh, en] of labels) {
+      const translated = context.__agyI18n.uiText(zh, en, language);
+      assert.ok(translated?.trim(), `${language}: missing ${en}`);
+      assert.doesNotMatch(translated, /[\u00b7\u2022\u2027\u30fb]/u, `${language}: forbidden dot in ${en}`);
+      if (language === 'zh-TW') assert.equal(translated, toZhTw(zh));
+      else if (pack) {
+        assert.equal(translated, pack.uiEntries[en], `${language}: ${en}`);
+        assert.notEqual(translated, en, `${language}: untranslated ${en}`);
+      }
+    }
+  }
+});

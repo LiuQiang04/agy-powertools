@@ -19,6 +19,7 @@ import {
   wrapCodeFence
 } from '../lib/session-parser.mjs';
 import { readDatabase } from '../lib/database.mjs';
+import { MAX_AI_CONTEXT_TURNS } from '../lib/settings.mjs';
 import { pricedSession } from '../lib/native-host.mjs';
 
 // These fixtures only use protobuf integers and length-delimited fields.
@@ -1121,6 +1122,115 @@ test('intent context checks adjacent history for repeated short unindexed replie
   writeTurns([earlier, latest]);
   assert.strictEqual(await resolveIntentTurns('intent', newBranch, root), newBranch);
   assert.deepEqual(await resolveIntentTurns('intent', matchingHistory, root), [earlier, latest]);
+});
+
+test('resolveIntentTurns and readCompletedIntentTurn support turnLimit up to 20 and expand tail reads past 256 KB', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-intent-expand-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const logs = join(root, 'brain', 'wide', '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  const pad = 'p'.repeat(45 * 1024);
+  const lines = [];
+  for (let i = 0; i < 10; i++) {
+    lines.push(JSON.stringify({ step_index: i * 2, type: 'USER_INPUT', content: `Prompt ${i + 1}` }));
+    lines.push(JSON.stringify({ step_index: i * 2 + 1, type: 'PLANNER_RESPONSE', content: `Reply ${i + 1} ${pad}` }));
+  }
+  const payload = lines.join('\n') + '\n';
+  assert.ok(Buffer.byteLength(payload) > 400 * 1024);
+  writeFileSync(join(logs, 'transcript.jsonl'), payload);
+
+  const dom = [{ user: 'Prompt 10', assistant: `Reply 10 ${pad}`, stepIndex: 18 }];
+  const resolved8 = await resolveIntentTurns('wide', dom, root, 8);
+  assert.equal(resolved8.length, 8);
+  assert.equal(resolved8[0].user, 'Prompt 3');
+  assert.equal(resolved8.at(-1).user, 'Prompt 10');
+
+  const completed10 = await readCompletedIntentTurn('wide', root, { turnLimit: 10 });
+  assert.equal(completed10.turns.length, 10);
+  assert.equal(completed10.turns[0].user, 'Prompt 1');
+
+  const manyLogs = join(root, 'brain', 'many', '.system_generated', 'logs');
+  mkdirSync(manyLogs, { recursive: true });
+  const manyLines = [];
+  for (let i = 0; i < 22; i++) {
+    manyLines.push(JSON.stringify({ step_index: i * 2, type: 'USER_INPUT', content: `U${i + 1}` }));
+    manyLines.push(JSON.stringify({ step_index: i * 2 + 1, type: 'PLANNER_RESPONSE', content: `A${i + 1}` }));
+  }
+  writeFileSync(join(manyLogs, 'transcript.jsonl'), manyLines.join('\n') + '\n');
+  assert.equal(MAX_AI_CONTEXT_TURNS, 20);
+  assert.equal((await resolveIntentTurns('many', [{ user: 'U22', assistant: 'A22', stepIndex: 42 }], root, MAX_AI_CONTEXT_TURNS)).length, MAX_AI_CONTEXT_TURNS);
+  assert.equal((await readCompletedIntentTurn('many', root, { turnLimit: MAX_AI_CONTEXT_TURNS })).turns.length, MAX_AI_CONTEXT_TURNS);
+});
+
+test('resolveIntentTurns and readCompletedIntentTurn attach redacted tools summary only on the latest turn when includeTools is true', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-intent-tools-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const logs = join(root, 'brain', 'tools-conv', '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  const steps = [
+    { step_index: 0, type: 'USER_INPUT', content: 'First task' },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      content: 'First done',
+      tool_calls: [{ name: 'edit_file', args: { Path: '/repo/earlier.mjs' } }]
+    },
+    { step_index: 2, type: 'GENERIC', content: 'OK' },
+    { step_index: 3, type: 'USER_INPUT', content: 'Second task' },
+    {
+      step_index: 4,
+      type: 'PLANNER_RESPONSE',
+      content: '',
+      tool_calls: [
+        { name: 'edit_file', args: { Path: '/repo/app.mjs' } },
+        { name: 'read_file', args: { Path: '/repo/app.mjs' } },
+        { name: 'read_file', args: { Path: '/repo/config.mjs' } },
+        { name: 'read_file', args: { Path: '/repo/.env.local' } },
+        { name: 'run_command', args: { CommandLine: 'cat .env', toolSummary: 'Inspect env' } },
+        { name: 'run_command', args: { CommandLine: 'docker compose --env-file=.env up' } },
+        { name: 'run_command', args: { CommandLine: 'npm test -- --token=sk-' + 'z'.repeat(48) } },
+        { name: 'update_focus', args: { focus: 'Working' } },
+        { name: 'default_api:update_steps', args: { steps: [] } }
+      ]
+    },
+    { step_index: 5, type: 'GENERIC', content: 'Edited' },
+    { step_index: 6, type: 'GENERIC', content: 'Read app' },
+    { step_index: 7, type: 'GENERIC', content: 'Read config' },
+    { step_index: 8, type: 'GENERIC', content: 'SECRET=1' },
+    { step_index: 9, type: 'GENERIC', content: 'SECRET=1' },
+    { step_index: 10, type: 'GENERIC', content: 'Started' },
+    { step_index: 11, type: 'GENERIC', content: 'Command exited with code 2\nfailed' },
+    { step_index: 12, type: 'ERROR_MESSAGE', content: 'ignored failure' },
+    { step_index: 13, type: 'ERROR_MESSAGE', content: 'ignored failure' },
+    { step_index: 14, type: 'PLANNER_RESPONSE', content: 'Tests failed.' }
+  ];
+  writeFileSync(join(logs, 'transcript.jsonl'), steps.map(s => JSON.stringify(s)).join('\n') + '\n');
+
+  const withoutTools = await resolveIntentTurns('tools-conv', [{ user: 'Second task', assistant: 'Tests failed.', stepIndex: 3 }], root, 2);
+  assert.equal(Object.hasOwn(withoutTools.at(-1), 'tools'), false);
+
+  const completed = await readCompletedIntentTurn('tools-conv', root, { turnLimit: 2, includeTools: true });
+  assert.equal(Object.hasOwn(completed.turns[0], 'tools'), false, 'earlier turn must not include tools');
+  const joined = completed.turns[1].tools.join('\n');
+  assert.ok(joined.includes('Edited files: app.mjs'));
+  assert.ok(joined.includes('Read files: config.mjs'));
+  assert.equal(joined.includes('Read files: app.mjs'), false);
+  assert.ok(joined.includes('[failed, exit 2]'));
+  assert.equal(joined.includes('z'.repeat(20)), false);
+  assert.equal(joined.includes('.env'), false);
+  assert.equal(joined.includes('Inspect env'), false);
+  assert.equal(joined.includes('update_focus'), false);
+  assert.equal(joined.includes('update_steps'), false);
+
+  // Omit tools when only ignored calls occurred
+  const quietLogs = join(root, 'brain', 'quiet-conv', '.system_generated', 'logs');
+  mkdirSync(quietLogs, { recursive: true });
+  writeFileSync(join(quietLogs, 'transcript.jsonl'), [
+    { step_index: 0, type: 'USER_INPUT', content: 'Hi' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', content: 'Hello', tool_calls: [{ name: 'update_focus', args: { focus: 'Hi' } }] }
+  ].map(s => JSON.stringify(s)).join('\n') + '\n');
+  const quiet = await readCompletedIntentTurn('quiet-conv', root, { turnLimit: 2, includeTools: true });
+  assert.equal(Object.hasOwn(quiet.turns[0], 'tools'), false);
 });
 
 test('Issue #389: completed blocking notify_user turns resolve to complete on disk while non-blocking notify_user stays running', t => {

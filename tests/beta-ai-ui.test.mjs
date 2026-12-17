@@ -283,11 +283,14 @@ function createFakeDom() {
       return this.querySelectorAll(sel)[0] || null;
     }
 
-    addEventListener(type, fn, capture = false) {
-      this._listeners.push({ type, fn, capture: Boolean(capture) });
+    addEventListener(type, fn, opts = false) {
+      const capture = typeof opts === 'object' && opts !== null ? Boolean(opts.capture) : Boolean(opts);
+      const passive = typeof opts === 'object' && opts !== null ? Boolean(opts.passive) : false;
+      this._listeners.push({ type, fn, capture, passive });
     }
-    removeEventListener(type, fn, capture = false) {
-      const idx = this._listeners.findIndex(l => l.type === type && l.fn === fn && l.capture === Boolean(capture));
+    removeEventListener(type, fn, opts = false) {
+      const capture = typeof opts === 'object' && opts !== null ? Boolean(opts.capture) : Boolean(opts);
+      const idx = this._listeners.findIndex(l => l.type === type && l.fn === fn && l.capture === capture);
       if (idx >= 0) this._listeners.splice(idx, 1);
     }
     dispatchEvent(event) {
@@ -1860,7 +1863,7 @@ test('Accepting via Tab and deleting back to empty restores cached suggestion wi
 // 15. Option A Triggering: Idle Switch Guard, Pointerdown/Tab Focus, Blur Abort vs Turn-End, Blank Chat
 // ---------------------------------------------------------------------------
 test('Issue #652: composer focus preserves a ready overlay and Escape dismissal across DOM step churn', async t => {
-  const harness = createHarness({ enabled: true, language: 'en', betaComposerPredict: true },
+  const harness = createHarness({ enabled: true, language: 'en', betaComposerPredict: true, betaPredictContextTurns: 2 },
     { useFakeTimers: true, initialNow: 10000 });
   const { h, document, api, env, timers, requests, advanceNow, flushMicrotasks } = harness;
   const editor = h('div', { contenteditable: 'true', role: 'textbox' });
@@ -3864,7 +3867,7 @@ test('Issue #292: Composer Prompt Enhancer honors custom betaPromptEnhanceHotkey
 test('composer prediction redacts credentials before DOM context truncation', async t => {
   for (const usePlanner of [true, false]) {
     await t.test(usePlanner ? 'planner response' : 'fallback response', async t => {
-      const harness = createHarness({ betaComposerPredict: true });
+      const harness = createHarness({ betaComposerPredict: true, betaPredictContextMaxChars: 2400 });
       const { h, document, api, env, requests, flushMicrotasks } = harness;
       const password = 'password=' + 'p'.repeat(70);
       const apiKey = 'sk-' + 'k'.repeat(70);
@@ -3913,6 +3916,71 @@ test('composer prediction redacts credentials before DOM context truncation', as
       }
     });
   }
+});
+
+test('composer prediction and prompt enhancement honor larger context limits while redacting credentials before truncation', async t => {
+  const harness = createHarness({
+    betaComposerPredict: true,
+    betaPredictContextTurns: 4,
+    betaPredictContextMaxChars: 8000,
+    betaPromptEnhance: true,
+    betaPromptEnhanceContext: true,
+    betaPromptEnhanceHistory: true,
+    betaPromptEnhanceHistoryTurns: 4
+  });
+  const { h, document, api, env, requests, flushMicrotasks } = harness;
+  const userSecret = 'sk-' + 'q'.repeat(60);
+  const assistantSecret = 'password=' + 'w'.repeat(60);
+  const longUser = 'u'.repeat(3970) + ' ' + userSecret + ' user-tail'.repeat(20);
+  const longAssistant = 'h'.repeat(1970) + ' ' + assistantSecret + ' ' + 'm'.repeat(300) + ' ' + 't'.repeat(5970) + ' reply-tail';
+  const convView = h('div', { 'data-testid': 'conversation-view' });
+  for (let i = 1; i <= 4; i++) {
+    convView.appendChild(h('div', { 'data-testid': 'user-input-step' }, `Prompt ${i}`));
+    convView.appendChild(h('div', { 'data-testid': 'agent-response' }, `Reply ${i}`));
+  }
+  convView.appendChild(h('div', { 'data-testid': 'user-input-step' }, longUser));
+  convView.appendChild(h('div', { 'data-testid': 'agent-response' }, h('div', { 'data-testid': 'planner-response-text' }, longAssistant)));
+
+  const editor = h('div', { contenteditable: 'true', role: 'textbox' });
+  const sendBtn = h('button', { type: 'button', 'data-testid': 'send-button', 'aria-label': 'Send message' }, 'Send');
+  convView.appendChild(h('div', { className: 'surface-composer-card' },
+    h('div', { 'data-testid': 'agent-input-box' }, h('div', {}, editor)),
+    h('div', { className: 'composer-footer' }, sendBtn)));
+  document.body.appendChild(convView);
+  harness.setConvId('conv-wide');
+
+  harness.setRequestHandler(method => method === 'beta.predictIntent'
+    ? { ok: true, suggestion: 'Next step' }
+    : { ok: true, enhanced: 'Enhanced draft' });
+
+  const controller = api.mountBetaAi(env);
+  t.after(() => controller.dispose());
+  await flushMicrotasks();
+
+  document.dispatchEvent({ type: 'pointerdown', button: 0, isTrusted: true, target: editor });
+  await flushMicrotasks();
+  const predictReq = requests.find(r => r.method === 'beta.predictIntent');
+  assert.ok(predictReq);
+  assert.equal(predictReq.params.turns.length, 4);
+  assert.equal(predictReq.params.turns[0].user, 'Prompt 2');
+  const latest = predictReq.params.turns.at(-1);
+  assert.equal(latest.user.length, 4000);
+  assert.match(latest.user, /\[REDACTED(?:_SECRET)?\]/);
+  assert.doesNotMatch(latest.user, /q{8}/);
+  const [head, tail] = latest.assistant.split('\n...\n');
+  assert.ok(head.length > 600 && head.length <= 2000);
+  assert.ok(tail.length > 1800 && tail.length <= 6000);
+  assert.match(head, /\[REDACTED(?:_SECRET)?\]/);
+  assert.doesNotMatch(latest.assistant, /w{8}/);
+
+  editor.textContent = 'polish my draft';
+  document.dispatchEvent({ type: 'input', target: editor });
+  document.querySelector('[data-testid="agy-composer-enhance-btn"]').dispatchEvent({ type: 'click', preventDefault() {}, stopPropagation() {} });
+  await flushMicrotasks();
+  const enhanceReq = requests.find(r => r.method === 'beta.enhancePrompt');
+  assert.ok(enhanceReq);
+  assert.equal(enhanceReq.params.turns.length, 4);
+  assert.equal(enhanceReq.params.turns[0].user, 'Prompt 2');
 });
 
 test('Composer inline refresh sits beside Tab when ready, whispers in corner when empty idle, hides while drafting, and never touches footer', async t => {
@@ -4528,4 +4596,155 @@ test('Issue #677: next turn skipped completion does not inherit observed from a 
   ghost = editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]');
   assert.equal(ghost?.getAttribute('data-agy-ghost-phase'), 'ready');
   assert.equal(ghost?.querySelector('.agy-beta-ghost-label')?.textContent, 'Fallback after skipped completion');
+});
+
+test('multi-line ghost overlay scrolls vertically via wheel while preserving click-through and cleanup', async () => {
+  const harness = createHarness({
+    enabled: true,
+    language: 'zh-CN',
+    betaComposerPredict: true
+  }, { useFakeTimers: true });
+  const { h, document, api, env, timers, computedStyles, flushMicrotasks } = harness;
+
+  const editor = h('div', { contenteditable: 'true', role: 'textbox' });
+  computedStyles.set(editor, {
+    display: 'block',
+    fontSize: '14px',
+    lineHeight: '20px',
+    paddingTop: '4px',
+    paddingRight: '8px',
+    paddingBottom: '4px',
+    paddingLeft: '8px'
+  });
+  const editorWrap = h('div', { className: 'relative w-full' }, editor);
+  const convView = h('div', { 'data-testid': 'conversation-view' },
+    h('div', { 'data-testid': 'user-input-step' }, 'Check the overlay'),
+    h('div', { 'data-testid': 'agent-response' }, h('div', { 'data-testid': 'planner-response-text' }, 'Done.')),
+    h('div', { 'data-testid': 'agent-input-box' }, editorWrap)
+  );
+  document.body.appendChild(convView);
+
+  const pending = [];
+  harness.setRequestHandler(method => {
+    if (method !== 'beta.predictIntent') return { ok: true };
+    return new Promise(resolve => pending.push(resolve));
+  });
+
+  const controller = api.mountBetaAi(env);
+  const docListenersBefore = document._listenerCount();
+  const wheelListeners = () => editorWrap._listeners.filter(l => l.type === 'wheel');
+
+  const styleCss = document.head.querySelector('style[data-agy-beta-ai-style]')?.textContent || '';
+  const extractRule = selector => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return styleCss.match(new RegExp(`${escaped}\\{([^}]*)\\}`))?.[1] || '';
+  };
+  const baseRule = extractRule('.agy-beta-ghost-overlay');
+  assert.match(baseRule, /(?:^|;)pointer-events:none(?:;|$)/);
+  assert.match(baseRule, /(?:^|;)overflow-x:hidden(?:;|$)/);
+  assert.match(baseRule, /(?:^|;)overflow-y:auto(?:;|$)/);
+  assert.match(baseRule, /(?:^|;)overscroll-behavior:contain(?:;|$)/);
+  assert.match(baseRule, /(?:^|;)scrollbar-width:none(?:;|$)/);
+  assert.match(baseRule, /(?:^|;)white-space:pre-wrap(?:;|$)/);
+  assert.doesNotMatch(baseRule, /(?:^|;)overflow:hidden(?:;|$)/);
+  assert.doesNotMatch(baseRule, /(?:^|;)white-space:nowrap(?:;|$)/);
+  assert.doesNotMatch(baseRule, /(?:^|;)align-items:center(?:;|$)/);
+  assert.match(extractRule('.agy-beta-ghost-overlay::-webkit-scrollbar'), /(?:^|;)display:none(?:;|$)/);
+  const loadingRule = extractRule('.agy-beta-ghost-overlay[data-agy-ghost-phase="loading"]');
+  assert.match(loadingRule, /(?:^|;)overflow:hidden(?:;|$)/);
+  assert.match(loadingRule, /(?:^|;)white-space:nowrap;text-overflow:ellipsis(?:;|$)/);
+  assert.match(extractRule('.agy-beta-ghost-overlay .agy-ghost-tab'), /(?:^|;)pointer-events:auto(?:;|$)/);
+  assert.match(extractRule('.agy-ghost-refresh'), /(?:^|;)pointer-events:auto(?:;|$)/);
+
+  // Loading overlay does not register a wheel listener
+  harness.setRunning(true);
+  harness.emit();
+  harness.setRunning(false);
+  harness.emit();
+  await flushMicrotasks();
+  timers.advance(160);
+  assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]')?.getAttribute('data-agy-ghost-phase'), 'loading');
+  assert.equal(wheelListeners().length, 0);
+
+  // Ready overlay attaches a single non-passive capture wheel listener on the container only
+  pending.shift()({ ok: true, suggestion: '第一行预测内容\n第二行预测内容\n第三行预测内容' });
+  await flushMicrotasks();
+  const ghost = editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]');
+  const tabBtn = ghost?.querySelector('button.agy-ghost-tab');
+  assert.equal(ghost?.getAttribute('data-agy-ghost-phase'), 'ready');
+  assert.ok(tabBtn);
+  assert.equal(document._listenerCount(), docListenersBefore);
+  assert.equal(wheelListeners().length, 1);
+  assert.equal(wheelListeners()[0].capture, true);
+  assert.equal(wheelListeners()[0].passive, false);
+
+  const sendWheel = props => {
+    const ev = { type: 'wheel', target: editor, deltaY: 0, deltaX: 0, deltaMode: 0, ...props };
+    editorWrap.dispatchEvent(ev);
+    return ev;
+  };
+
+  // No overflow (and 1px subpixel rounding) does not intercept wheel events
+  ghost.scrollTop = 0;
+  ghost.clientHeight = 24;
+  ghost.scrollHeight = 24;
+  assert.equal(sendWheel({ deltaY: 20 }).defaultPrevented, false);
+  ghost.scrollHeight = 25;
+  assert.equal(sendWheel({ deltaY: 20 }).defaultPrevented, false);
+  assert.equal(ghost.scrollTop, 0);
+
+  // Overflowing overlay scrolls in pixel, line, and page modes and clamps at bounds
+  ghost.scrollHeight = 72; // maxScroll = 48
+  assert.equal(sendWheel({ deltaY: -10 }).defaultPrevented, false); // already at top
+  assert.equal(sendWheel({ deltaY: 20, ctrlKey: true }).defaultPrevented, false); // zoom ignored
+  assert.equal(sendWheel({ deltaY: 10, deltaX: 40 }).defaultPrevented, false); // horizontal ignored
+  assert.equal(ghost.scrollTop, 0);
+
+  assert.equal(sendWheel({ deltaY: 20 }).defaultPrevented, true);
+  assert.equal(ghost.scrollTop, 20);
+
+  // Wheeling while hovering the interactive Tab button also scrolls and prevents native double-scroll
+  assert.equal(sendWheel({ target: tabBtn, deltaY: 12 }).defaultPrevented, true);
+  assert.equal(ghost.scrollTop, 32);
+
+  // Clicking the editor keeps the ghost overlay mounted and preserves scrollTop
+  document.dispatchEvent({ type: 'pointerdown', button: 0, isTrusted: true, target: editor });
+  assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), ghost);
+  assert.equal(ghost.scrollTop, 32);
+  assert.equal(wheelListeners().length, 1);
+
+  // Clamps to maxScroll and stops preventing once already at bottom
+  assert.equal(sendWheel({ deltaY: 100 }).defaultPrevented, true);
+  assert.equal(ghost.scrollTop, 48);
+  assert.equal(sendWheel({ deltaY: 20 }).defaultPrevented, false);
+  assert.equal(ghost.scrollTop, 48);
+
+  // Line mode (20px) and page mode (clientHeight = 24px)
+  assert.equal(sendWheel({ deltaY: -1, deltaMode: 1 }).defaultPrevented, true);
+  assert.equal(ghost.scrollTop, 28);
+  assert.equal(sendWheel({ deltaY: -1, deltaMode: 2 }).defaultPrevented, true);
+  assert.equal(ghost.scrollTop, 4);
+  assert.equal(sendWheel({ deltaY: -20 }).defaultPrevented, true);
+  assert.equal(ghost.scrollTop, 0);
+  assert.equal(sendWheel({ deltaY: -20 }).defaultPrevented, false);
+
+  // Clearing ghost overlay removes the wheel listener and stops intercepting
+  document.activeElement = editor;
+  document.dispatchEvent({ type: 'keydown', key: 'Escape', target: editor });
+  assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
+  assert.equal(wheelListeners().length, 0);
+  assert.equal(sendWheel({ deltaY: 20 }).defaultPrevented, false);
+
+  // Re-trigger via corner refresh and verify dispose() cleans up the wheel listener too
+  const cornerRefresh = editorWrap.querySelector('[data-testid="agy-predict-refresh-trigger"]');
+  assert.ok(cornerRefresh);
+  cornerRefresh.click();
+  await flushMicrotasks();
+  pending.shift()({ ok: true, suggestion: 'Line 1\nLine 2\nLine 3' });
+  await flushMicrotasks();
+  assert.equal(wheelListeners().length, 1);
+
+  controller.dispose();
+  assert.equal(wheelListeners().length, 0);
+  assert.equal(document._listenerCount(), 0);
 });

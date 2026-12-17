@@ -487,3 +487,65 @@ test('createPromptEnhancer enhances prompts via custom provider, honors aborts, 
     custom_rewrite_instructions: 'Keep it concise.'
   });
 });
+
+test('buildEnhancementMessages preserves long Chinese history, keeps the tail on UTF-8 byte overflow, honors options, and falls back on nullish limits', () => {
+  const longChinese = '请帮我排查登录重定向死循环并补充完整的单元测试覆盖。'.repeat(180);
+  assert.ok(longChinese.length >= 4000);
+  assert.ok(Buffer.byteLength(longChinese) >= 12000);
+  const zhRes = buildEnhancementMessages({
+    draft: '继续优化',
+    includeHistory: true,
+    recentTurns: [{ user: '上次问题', assistant: longChinese }]
+  });
+  assert.ok(JSON.parse(zhRes.prompt).recent_conversation.includes(longChinese));
+
+  // HTML-escaped '<' characters expand to 6 UTF-8 bytes each (\u003c), pushing serialized input past MAX_ENHANCE_INPUT_BYTES
+  const overflowing = `OLD_HEAD_MARKER ${'<'.repeat(62000)} NEW_TAIL_MARKER`;
+  const overflowRes = buildEnhancementMessages({
+    draft: 'refine',
+    includeHistory: true,
+    historyMaxChars: 64000,
+    recentTurns: [{ user: 'hi', assistant: overflowing }]
+  });
+  assert.ok(Buffer.byteLength(overflowRes.system) + Buffer.byteLength(overflowRes.prompt) <= MAX_ENHANCE_INPUT_BYTES);
+  const recent = JSON.parse(overflowRes.prompt).recent_conversation;
+  assert.ok(recent.startsWith('...'));
+  assert.ok(recent.includes('NEW_TAIL_MARKER'));
+  assert.equal(recent.includes('OLD_HEAD_MARKER'), false);
+
+  // Explicit historyMaxTurns, historyMaxChars, includeCode: false
+  const turns = Array.from({ length: 6 }, (_, i) => ({
+    user: `Turn ${i + 1}`,
+    assistant: i === 5 ? `Reply ${i + 1}\n\`\`\`js\nconst secretFn_${i} = 1;\n\`\`\`\n${'x'.repeat(1500)} FINAL_END` : `Reply ${i + 1}`
+  }));
+  const restricted = JSON.parse(buildEnhancementMessages({
+    draft: 'next',
+    includeHistory: true,
+    historyMaxTurns: 2,
+    historyMaxChars: 1200,
+    includeCode: false,
+    recentTurns: turns
+  }).prompt).recent_conversation;
+  assert.equal(restricted.includes('Turn 4'), false);
+  assert.equal(restricted.includes('secretFn_5'), false);
+  assert.ok(restricted.includes('[code block]'));
+  assert.ok(restricted.includes('FINAL_END'));
+  assert.ok(restricted.length <= 1200);
+
+  // null/undefined numeric limits fall back to defaults rather than clamping to 1 / 1000
+  const mediumTurns = Array.from({ length: 6 }, (_, i) => ({
+    user: `U${i + 1}`,
+    assistant: `A${i + 1} ${'m'.repeat(300)}`
+  }));
+  for (const [historyMaxTurns, historyMaxChars] of [[null, null], [undefined, undefined]]) {
+    const conv = JSON.parse(buildEnhancementMessages({
+      draft: 'next',
+      includeHistory: true,
+      historyMaxTurns,
+      historyMaxChars,
+      recentTurns: mediumTurns
+    }).prompt).recent_conversation;
+    assert.ok(conv.includes('U1') && conv.includes('U6'));
+    assert.ok(conv.length > 1500);
+  }
+});
